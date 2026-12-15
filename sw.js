@@ -1,4 +1,4 @@
-const CACHE = 'gym-buddies-v6';
+const CACHE = 'gym-buddies-v7';
 const SHELL = [
     './',
     './index.html',

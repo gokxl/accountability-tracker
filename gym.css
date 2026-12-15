@@ -604,3 +604,12 @@ label.btn { cursor: pointer; }
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* ---------- pause ---------- */
+.pause-card { display: flex; align-items: center; gap: 12px; border-color: rgba(56, 189, 248, .4); background: linear-gradient(180deg, rgba(56, 189, 248, .12), rgba(56, 189, 248, .04)); }
+.pause-card strong { color: #7dd3fc; }
+.pill.pause { background: rgba(56, 189, 248, .15); color: #7dd3fc; }
+.cal-day.paused, .wk-dot.paused, .lg-pause { background: repeating-linear-gradient(135deg, rgba(56, 189, 248, .26) 0 4px, rgba(56, 189, 248, .08) 4px 8px); }
+.cal-day.paused { color: #7dd3fc; }
+.pause-rules { margin-top: 20px; }
+.field input[readonly] { opacity: .6; }

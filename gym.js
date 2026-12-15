@@ -1,6 +1,6 @@
 'use strict';
 (function () {
-    const APP_VERSION = '3.3.0';
+    const APP_VERSION = '3.4.0';
     // config.js uses a top-level const, which is not exposed as window.CONFIG.
     const CFG = typeof CONFIG !== 'undefined' ? CONFIG : {};
     const qs = new URLSearchParams(location.search);
@@ -31,6 +31,8 @@
     const DIFF = g => 0.80 + 0.05 * g;
     // Plan-change penalty escalates with the (weighted) number of changes in the last 90 days.
     const PENALTY = c => Math.max(0.6, 1 - 0.05 * c * (c + 1) / 2);
+    // Pauses (trips, illness) freeze streaks and plan targets. Limits keep them for real breaks, not dodging a bad week.
+    const PAUSE = { minDays: 3, maxDays: 30, yearDays: 30, yearCount: 3, gapDays: 14, leadDays: 60 };
     const COLOR_RE = /^#[0-9a-f]{6}$/i;
     const TOMB_RE = /^[ds]:\d{4}-\d{2}-\d{2}$/;
     const TOMB_KEEP_MS = 180 * 864e5;
@@ -87,6 +89,58 @@
             const t = Date.parse(e.at);
             return c + (e.w && t > lo && t <= atMs ? e.w : 0);
         }, 0);
+    }
+
+    // ---------- pauses ----------
+    const pauseLen = (from, to) => dayDiff(parseKey(from), parseKey(to)) + 1;
+    function pausedSet(m) {
+        const set = new Set();
+        for (const p of m.pauses || []) {
+            for (let d = parseKey(p.from), end = parseKey(p.to); d <= end; d = addDays(d, 1)) set.add(keyOf(d));
+        }
+        return set;
+    }
+    const pauseOn = (m, k) => (m.pauses || []).find(p => p.from <= k && k <= p.to) || null;
+    // The pause running today, else the scheduled one (only one can be open at a time).
+    const openPauseOf = m => (m.pauses || []).find(p => p.to >= todayKey()) || null;
+    function pauseDaysIn(from, to, y) {
+        const a = from > `${y}-01-01` ? from : `${y}-01-01`, b = to < `${y}-12-31` ? to : `${y}-12-31`;
+        return a > b ? 0 : pauseLen(a, b);
+    }
+    // Pauses count toward the year they start in; paused days toward the year they fall in.
+    function pauseUsage(m, y, skip) {
+        const list = (m.pauses || []).filter(p => p !== skip);
+        return {
+            count: list.filter(p => p.from.slice(0, 4) === String(y)).length,
+            days: list.reduce((n, p) => n + pauseDaysIn(p.from, p.to, y), 0)
+        };
+    }
+
+    // Why a pause from `from` to `to` isn't allowed ('' if it is). `edit` is the open pause being changed.
+    function pauseError(m, from, to, edit) {
+        if (!DATE_RE.test(from) || !DATE_RE.test(to)) return 'Pick both dates';
+        if (to < from) return 'The last day must be on or after the first day';
+        const tk = todayKey(), started = !!edit && edit.from <= tk;
+        if (started && from !== edit.from) return "A pause that has started can't be moved";
+        if (!started && from < tk) return "Pauses can't be backdated. Start today or later.";
+        if (to < tk) return 'The last day must be today or later';
+        if (from > keyOf(addDays(today(), PAUSE.leadDays))) return `You can schedule up to ${PAUSE.leadDays} days ahead`;
+        const len = pauseLen(from, to);
+        if (len < PAUSE.minDays) return `A pause is at least ${PAUSE.minDays} days. Shorter breaks are what rest days are for.`;
+        if (len > PAUSE.maxDays) return `A pause can be at most ${PAUSE.maxDays} days`;
+        if (!edit && openPauseOf(m)) return 'You already have a pause running or scheduled';
+        for (const p of (m.pauses || []).filter(q => q !== edit)) {
+            if (p.from <= to && from <= p.to) return 'That overlaps an earlier pause';
+            const gap = p.to < from ? pauseLen(p.to, from) - 2 : pauseLen(to, p.from) - 2;
+            if (gap < PAUSE.gapDays) return `Leave at least ${PAUSE.gapDays} active days between pauses (your last one ended ${fmtShort(p.to)})`;
+        }
+        const fy = Number(from.slice(0, 4));
+        if (pauseUsage(m, fy, edit).count >= PAUSE.yearCount) return `You've used all ${PAUSE.yearCount} pauses for ${fy}`;
+        for (let y = fy; y <= Number(to.slice(0, 4)); y++) {
+            const left = PAUSE.yearDays - pauseUsage(m, y, edit).days;
+            if (pauseDaysIn(from, to, y) > left) return `Only ${Math.max(0, left)} pause day${left === 1 ? '' : 's'} left for ${y}`;
+        }
+        return '';
     }
 
     // A week counts toward the month containing its Thursday (where most of its days fall).
@@ -150,6 +204,15 @@
             const legacy = clamp(parseInt(raw.weeklyGoal, 10) || DEFAULT_GOAL, 1, 7);
             gh.unshift({ from: startWk, goal: gh.length ? gh[0].goal : legacy, at: createdAt, w: 0 });
         }
+        const pauses = [];
+        if (Array.isArray(raw.pauses)) {
+            const list = raw.pauses.slice(0, 100).filter(p => p && DATE_RE.test(p.from || '') && DATE_RE.test(p.to || '')
+                && p.from <= p.to && pauseLen(p.from, p.to) <= PAUSE.maxDays).sort((a, b) => a.from.localeCompare(b.from));
+            for (const p of list) {
+                if (pauses.length && pauses[pauses.length - 1].to >= p.from) continue;
+                pauses.push({ from: p.from, to: p.to, at: isIso(p.at) ? p.at : createdAt });
+            }
+        }
         return {
             id: raw.id,
             name: cleanName(raw.name) || 'Member',
@@ -157,6 +220,7 @@
             color: COLOR_RE.test(raw.color || '') ? raw.color : COLORS[0],
             weeklyGoal: goalFor({ goalHistory: gh }, keyOf(startOfWeek(today()))),
             goalHistory: gh,
+            pauses,
             pinHash: typeof raw.pinHash === 'string' ? raw.pinHash : '',
             pinSalt: typeof raw.pinSalt === 'string' ? raw.pinSalt : '',
             createdAt,
@@ -172,7 +236,7 @@
     const isoMax = (a, b) => ((a || '') >= (b || '') ? a || '' : b || '');
     const canon = v => (Array.isArray(v) ? v.map(canon)
         : v && typeof v === 'object' ? Object.keys(v).sort().reduce((o, k) => { o[k] = canon(v[k]); return o; }, {}) : v);
-    const memberSig = m => JSON.stringify(canon([m.days, m.steps, m.su, m.tomb, m.name, m.emoji, m.color, m.pinHash, m.pinSalt, m.goalHistory, m.profileAt]));
+    const memberSig = m => JSON.stringify(canon([m.days, m.steps, m.su, m.tomb, m.name, m.emoji, m.color, m.pinHash, m.pinSalt, m.goalHistory, m.profileAt, m.pauses || []]));
 
     // Combine two copies of the same member field by field so an out-of-date copy can never erase newer data.
     // Each check-in / step entry keeps its own timestamp; deletions are recorded as timestamped tombstones.
@@ -208,6 +272,7 @@
         return {
             id: a.id, name: pa.name, emoji: pa.emoji, color: pa.color,
             weeklyGoal: goalFor({ goalHistory }, keyOf(startOfWeek(today()))), goalHistory,
+            pauses: (pa.pauses || []).map(p => Object.assign({}, p)),
             pinHash: pa.pinHash, pinSalt: pa.pinSalt,
             createdAt: a.createdAt <= b.createdAt ? a.createdAt : b.createdAt,
             updatedAt: isoMax(a.updatedAt, b.updatedAt), profileAt: pa.profileAt,
@@ -510,11 +575,17 @@
     // ---------- stats ----------
     const memo = new Map();
 
-    function longestRun(keys) {
+    // Paused days between two check-ins don't break a run.
+    const bridged = (a, b, paused) => {
+        for (let d = addDays(a, 1); d < b; d = addDays(d, 1)) if (!paused || !paused.has(keyOf(d))) return false;
+        return true;
+    };
+
+    function longestRun(keys, paused) {
         let best = 0, run = 0, prev = null;
         for (const k of keys) {
             const d = parseKey(k);
-            run = prev && dayDiff(prev, d) === 1 ? run + 1 : 1;
+            run = prev && bridged(prev, d, paused) ? run + 1 : 1;
             best = Math.max(best, run);
             prev = d;
         }
@@ -523,12 +594,16 @@
 
     function computeStats(m) {
         const keys = Object.keys(m.days).sort();
-        const set = new Set(keys);
+        const set = new Set(keys), paused = pausedSet(m);
         const t = today(), tk = keyOf(t), nowMs = Date.now();
 
-        // Today doesn't break the streak until it's over.
+        // Today doesn't break the streak until it's over; paused days are skipped, not counted.
         let streak = 0;
-        for (let d = set.has(tk) ? t : addDays(t, -1); set.has(keyOf(d)); d = addDays(d, -1)) streak++;
+        for (let d = set.has(tk) ? t : addDays(t, -1); ; d = addDays(d, -1)) {
+            const k = keyOf(d);
+            if (set.has(k)) streak++;
+            else if (!paused.has(k)) break;
+        }
 
         const dow = [0, 0, 0, 0, 0, 0, 0], months = {}, weeks = {};
         for (const k of keys) {
@@ -543,20 +618,37 @@
         const curWk = keyOf(startOfWeek(t));
         const created = new Date(m.createdAt);
         created.setHours(0, 0, 0, 0);
-        const startWk = keyOf(startOfWeek(created));
-        const scored = [];
+        const startWk = keyOf(startOfWeek(created)), createdKey = keyOf(created);
+        const scored = [], pausedWeeks = new Set();
+        let cur = null;
         for (let w = parseKey(startWk); keyOf(w) <= curWk; w = addDays(w, 7)) {
             const wk = keyOf(w), goal = goalFor(m, wk);
-            // The joining week only expects a share of the plan for the days left in it.
-            const plan = wk === startWk ? Math.max(1, Math.round(goal * (7 - (created.getDay() + 6) % 7) / 7)) : goal;
-            const done = weeks[wk] || 0, A = Math.min(done / plan, 1), complete = wk < curWk;
+            // Only days after joining and outside pauses are expected, so partial weeks expect a share of the plan.
+            let active = 0;
+            for (let i = 0; i < 7; i++) {
+                const k = keyOf(addDays(w, i));
+                if (k >= createdKey && !paused.has(k)) active++;
+            }
+            const done = weeks[wk] || 0, complete = wk < curWk;
             const mult = PENALTY(changeLoad(m, complete ? addDays(w, 7).getTime() - 1 : nowMs));
-            scored.push({ wk, goal, plan, done, A, mult, pts: A * DIFF(goal) * mult * 100, complete, month: scoreMonthOf(wk) });
+            if (!active) {
+                // Fully paused weeks aren't scored, so they neither earn nor break anything.
+                pausedWeeks.add(wk);
+                if (!complete) cur = { wk, goal, plan: 0, done, A: 0, mult, pts: 0, complete, paused: true, month: scoreMonthOf(wk) };
+                continue;
+            }
+            const plan = active === 7 ? goal : Math.max(1, Math.round(goal * active / 7));
+            const A = Math.min(done / plan, 1);
+            const x = { wk, goal, plan, done, A, mult, pts: A * DIFF(goal) * mult * 100, complete, month: scoreMonthOf(wk) };
+            scored.push(x);
+            if (!complete) cur = x;
         }
-        const cur = scored.length ? scored[scored.length - 1] : {
-            wk: curWk, goal: m.weeklyGoal, plan: m.weeklyGoal, done: weeks[curWk] || 0, A: 0,
-            mult: PENALTY(changeLoad(m, nowMs)), pts: 0, complete: false, month: scoreMonthOf(curWk)
-        };
+        if (!cur) {
+            cur = {
+                wk: curWk, goal: m.weeklyGoal, plan: m.weeklyGoal, done: weeks[curWk] || 0, A: 0,
+                mult: PENALTY(changeLoad(m, nowMs)), pts: 0, complete: false, month: scoreMonthOf(curWk)
+            };
+        }
         const closedWeeks = scored.filter(x => x.complete);
 
         let weekStreak = cur.A >= 1 ? 1 : 0;
@@ -574,7 +666,11 @@
         const lastChange = Math.max(Date.parse(m.createdAt), ...m.goalHistory.filter(e => e.w > 0).map(e => Date.parse(e.at)));
 
         const firstDay = keys.length ? parseKey(keys[0]) : null;
-        const weeksActive = firstDay ? Math.max(1, Math.ceil((dayDiff(firstDay, t) + 1) / 7)) : 0;
+        let span = firstDay ? dayDiff(firstDay, t) + 1 : 0;
+        if (firstDay) for (const k of paused) if (k >= keys[0] && k <= tk) span--;
+        const weeksActive = firstDay ? Math.max(1, Math.ceil(span / 7)) : 0;
+        let activeLeft = 0;
+        for (let d = t; keyOf(d) < keyOf(addDays(startOfWeek(t), 7)); d = addDays(d, 1)) if (!paused.has(keyOf(d))) activeLeft++;
 
         const steps = m.steps || {}, mKey = tk.slice(0, 7);
         let stepsTotal = 0, stepsWeek = 0, stepsMonth = 0, maxSteps = 0, stepDays = 0;
@@ -591,7 +687,8 @@
             stepsTotal, stepsWeek, stepsMonth, maxSteps, stepDays,
             stepsToday: steps[tk] || 0,
             stepsAvg: stepDays ? Math.round(stepsTotal / stepDays) : 0,
-            total: keys.length, streak, longest: longestRun(keys),
+            total: keys.length, streak, longest: longestRun(keys, paused),
+            paused, pausedWeeks, activeLeft, pausedToday: pauseOn(m, tk), openPause: openPauseOf(m),
             week: cur.done, plan: cur.plan, goal: cur.goal, weekA: cur.A, weekPts: cur.pts, mult: cur.mult,
             changes: changeLoad(m, nowMs), scored, cur, monthWeeks, monthScore, scoreMonth: cur.month,
             monthCS: monthScore[cur.month] === undefined ? null : monthScore[cur.month],
@@ -662,7 +759,7 @@
     const weeksIn = (p, mk) => stats(p).scored.filter(x => x.month === mk);
     const CHALLENGES = [
         { icon: '💎', name: 'Perfect Weeks', desc: 'Most weeks with your plan fully done', score: (p, mk) => weeksIn(p, mk).filter(x => x.A >= 1).length },
-        { icon: '🔥', name: 'Streak Master', desc: 'Longest run of consecutive days this month', score: (p, mk) => longestRun(monthKeys(p, mk)) },
+        { icon: '🔥', name: 'Streak Master', desc: 'Longest run of consecutive days this month', score: (p, mk) => longestRun(monthKeys(p, mk), stats(p).paused) },
         { icon: '🎯', name: 'Zero Misses', desc: 'Fewest planned sessions missed (finished weeks)', low: true, unit: 'missed', score: (p, mk) => weeksIn(p, mk).filter(x => x.complete).reduce((s, x) => s + Math.max(0, x.plan - x.done), 0) },
         { icon: '🎨', name: 'Variety Pack', desc: 'Most different workout types logged', score: (p, mk) => new Set(monthKeys(p, mk).flatMap(k => p.days[k].w || [])).size },
         { icon: '👣', name: 'Steady Steps', desc: 'Most days with steps logged this month', score: (p, mk) => Object.keys(p.steps || {}).filter(k => k.startsWith(mk)).length }
@@ -879,13 +976,17 @@
     // ---------- views ----------
     function motivation(m, s, b) {
         const tk = todayKey();
+        if (s.pausedToday) {
+            return m.days[tk] ? 'Training on your break? Respect. It still counts for your streak and totals 💪'
+                : `Enjoy your break 🏖️ Your streak and plan are on hold until ${fmtShort(s.pausedToday.to)}.`;
+        }
         const left = s.plan - s.week;
         if (m.days[tk]) {
             if (left <= 0) return s.week > s.plan ? `Plan done (${s.week}/${s.plan}). Extra sessions are a bonus for you, not points 😉` : 'Plan complete! Full points locked in this week 🎉';
             return `${s.streak > 1 ? `${s.streak}-day streak 🔥 ` : 'Nice work! '}${left} more to complete your plan.`;
         }
         if (left <= 0) return 'Plan already done this week. Rest day or bonus round? 😤';
-        const daysLeft = 7 - (today().getDay() + 6) % 7;
+        const daysLeft = s.activeLeft;
         if (left > daysLeft) return `${left} sessions left, ${daysLeft} day${daysLeft > 1 ? 's' : ''} to go. Every one counts.`;
         if (left === daysLeft) return `No more rest days if you want full points: ${left} left in ${daysLeft} day${daysLeft > 1 ? 's' : ''}.`;
         if (s.streak > 1) return `Your ${s.streak}-day streak is on the line. Keep it alive!`;
@@ -895,20 +996,22 @@
 
     function viewToday() {
         const m = me(), s = stats(m), b = buddy(), tk = todayKey();
-        const entry = m.days[tk];
+        const entry = m.days[tk], pz = s.pausedToday;
         const yk = keyOf(addDays(today(), -1));
         const inner = entry
             ? `<span class="ci-check">✓</span><span class="ci-label">Checked in</span><span class="ci-sub">${entry.t ? `at ${fmtTime(entry.t)}` : 'today'}</span>`
-            : `${ICON_DUMBBELL}<span class="ci-label">Tap to check in</span><span class="ci-sub">Went to the gym today?</span>`;
+            : `${ICON_DUMBBELL}<span class="ci-label">Tap to check in</span><span class="ci-sub">${pz ? 'Optional while on pause' : 'Went to the gym today?'}</span>`;
+        const ring = s.plan ? Math.min(1, s.week / s.plan) : entry ? 1 : 0;
         return `${syncWarnCard()}<section class="card hero ${entry ? 'done' : ''}">
-                <div class="hero-top"><span class="eyebrow">This week · ${Math.round(s.weekPts)} pts</span><span class="chip">${s.week}/${s.plan} planned</span></div>
-                <button class="checkin" data-action="checkin" aria-pressed="${!!entry}" style="--ring:${Math.min(1, s.week / s.plan)}" aria-label="${entry ? 'Checked in today. Tap to undo' : 'Check in for today'}">
+                <div class="hero-top"><span class="eyebrow">${pz ? `On pause · back ${fmtShort(keyOf(addDays(parseKey(pz.to), 1)))}` : `This week · ${Math.round(s.weekPts)} pts`}</span><span class="chip">${s.cur.paused ? '🏖️ Paused' : `${s.week}/${s.plan} planned`}</span></div>
+                <button class="checkin" data-action="checkin" aria-pressed="${!!entry}" style="--ring:${ring}" aria-label="${entry ? 'Checked in today. Tap to undo' : 'Check in for today'}">
                     <span class="checkin-ring"></span>
                     <span class="checkin-inner">${inner}</span>
                 </button>
                 <p class="hero-msg">${esc(motivation(m, s, b))}</p>
                 ${entry ? chipsHtml(tk, entry) : (!m.days[yk] && s.total ? `<button class="link-btn" data-action="log-day" data-key="${yk}">Forgot yesterday? Log it</button>` : '')}
             </section>
+            ${pauseCard(s)}
             <section class="tiles">
                 ${tile('🔥', s.streak, 'day streak')}
                 ${tile('⭐', s.weekStreak, 'perfect weeks')}
@@ -925,12 +1028,22 @@
 
     const scoreRing = (v, c) => `<span class="sring" style="--c:${c};--p:${v === null ? 0 : Math.min(v, 100)}"><b>${fmtPts(v)}</b></span>`;
 
+    function pauseCard(s) {
+        const p = s.openPause;
+        if (!p) return '';
+        const len = pauseLen(p.from, p.to);
+        const title = s.pausedToday ? `On pause until ${fmtShort(p.to)}` : `Pause starts ${fmtShort(p.from)}`;
+        const sub = s.pausedToday ? `Day ${pauseLen(p.from, todayKey())} of ${len} · streak and plan are frozen`
+            : `${len} days, until ${fmtShort(p.to)} · streak and plan freeze then`;
+        return `<section class="card pause-card"><span class="nb-ic">🏖️</span><div class="grow"><strong>${title}</strong><small>${sub}</small></div><button class="btn btn-sm btn-ghost" data-action="pause">Manage</button></section>`;
+    }
+
     function scoreCard(m, b) {
         const people = [m, b].filter(Boolean), sm = stats(m);
         const rows = people.map(p => {
             const x = stats(p), wks = x.monthWeeks[x.scoreMonth] || [];
-            const sub = x.monthCS === null ? 'Scored after your first full week' : `${wks.filter(w => w.A >= 1).length}/${wks.length} perfect week${wks.length === 1 ? '' : 's'}`;
-            return `<div class="score-row">${scoreRing(x.monthCS, colorOf(p))}<div class="grow"><strong>${esc(p.name)}</strong><small>${sub} · this week ${Math.round(x.weekPts)} pts so far${x.mult < 1 ? ` · ×${x.mult.toFixed(2)} plan change` : ''}</small></div></div>`;
+            const sub = x.monthCS === null ? (x.cur.paused ? 'On pause 🏖️' : 'Scored after your first full week') : `${wks.filter(w => w.A >= 1).length}/${wks.length} perfect week${wks.length === 1 ? '' : 's'}`;
+            return `<div class="score-row">${scoreRing(x.monthCS, colorOf(p))}<div class="grow"><strong>${esc(p.name)}</strong><small>${sub} · ${x.cur.paused ? 'this week paused' : `this week ${Math.round(x.weekPts)} pts so far`}${x.mult < 1 ? ` · ×${x.mult.toFixed(2)} plan change` : ''}</small></div></div>`;
         }).join('');
         let verdict = '';
         if (b) {
@@ -993,10 +1106,14 @@
         }
         const bs = stats(b), trained = !!b.days[todayKey()], diff = Math.round(s.weekPts - bs.weekPts);
         const line = diff === 0 ? 'Level on points this week' : diff > 0 ? `You lead this week by ${diff} pts` : `${b.name} leads this week by ${-diff} pts`;
+        const bp = bs.pausedToday, soon = !bp && bs.openPause;
+        const status = trained ? 'trained today 💪' : bp ? 'is on a break 🏖️' : "hasn't checked in yet";
+        const sub = bp ? `Back ${fmtShort(keyOf(addDays(parseKey(bp.to), 1)))} · 🔥 ${bs.streak}-day streak kept`
+            : `🔥 ${bs.streak}-day streak · ${bs.cur.paused ? 'week paused' : `${bs.week}/${bs.plan} planned this week`}${soon ? ` · pause from ${fmtShort(soon.from)}` : ''}`;
         return `<section class="card buddy-card">
                 <div class="buddy-row">${av(b)}
-                    <div class="grow"><strong>${esc(b.name)} ${trained ? 'trained today 💪' : "hasn't checked in yet"}</strong><small>🔥 ${bs.streak}-day streak · ${bs.week}/${bs.plan} planned this week</small></div>
-                    ${trained ? '<span class="pill good">Done</span>' : '<button class="btn btn-sm btn-ghost" data-action="nudge">Nudge 👊</button>'}
+                    <div class="grow"><strong>${esc(b.name)} ${status}</strong><small>${sub}</small></div>
+                    ${trained ? '<span class="pill good">Done</span>' : bp ? '<span class="pill pause">Paused</span>' : '<button class="btn btn-sm btn-ghost" data-action="nudge">Nudge 👊</button>'}
                 </div>
                 <div class="buddy-foot">${esc(line)}</div>
             </section>`;
@@ -1007,8 +1124,8 @@
         const head = `<div class="wk-row wk-head"><span></span>${DOW.map(d => `<span>${d[0]}</span>`).join('')}<span></span></div>`;
         const rows = people.map(p => `<div class="wk-row"><span class="wk-name">${esc(p.name)}</span>${DOW.map((_, i) => {
             const k = keyOf(addDays(ws, i));
-            return `<span class="wk-dot ${p.days[k] ? 'on' : ''} ${k === tk ? 'today' : ''} ${k > tk ? 'future' : ''}" style="--c:${colorOf(p)}"></span>`;
-        }).join('')}<span class="wk-count">${stats(p).week}/${stats(p).plan}</span></div>`).join('');
+            return `<span class="wk-dot ${p.days[k] ? 'on' : stats(p).paused.has(k) ? 'paused' : ''} ${k === tk ? 'today' : ''} ${k > tk ? 'future' : ''}" style="--c:${colorOf(p)}"></span>`;
+        }).join('')}<span class="wk-count">${stats(p).cur.paused ? '🏖️' : `${stats(p).week}/${stats(p).plan}`}</span></div>`).join('');
         return `<section class="card"><h3>This week</h3>${head}${rows}</section>`;
     }
 
@@ -1040,13 +1157,14 @@
         const t = today(), tk = todayKey();
         const isCur = y === t.getFullYear() && mo === t.getMonth();
         let cells = DOW.map(d => `<span class="cal-dow">${d[0]}</span>`).join('') + '<span class="cal-day empty"></span>'.repeat(lead);
-        let mine = 0, bud = 0, both = 0;
+        let mine = 0, bud = 0, both = 0, off = 0;
+        const myPaused = stats(m).paused;
         for (let d = 1; d <= dim; d++) {
             const k = keyOf(new Date(y, mo, d));
-            const a = !!m.days[k], o = !!(b && b.days[k]), fut = k > tk;
-            mine += a; bud += o; both += a && o;
-            const label = `${fmtShort(k)}${a ? ', you trained' : ''}${o ? `, ${esc(b.name)} trained` : ''}`;
-            cells += `<button class="cal-day ${a ? 'mine' : ''} ${k === tk ? 'today' : ''} ${fut ? 'future' : ''}" data-action="day" data-key="${k}" ${fut ? 'disabled' : ''} aria-label="${label}">${d}${o ? '<span class="bd"></span>' : ''}</button>`;
+            const a = !!m.days[k], o = !!(b && b.days[k]), fut = k > tk, pz = !a && myPaused.has(k);
+            mine += a; bud += o; both += a && o; off += pz;
+            const label = `${fmtShort(k)}${a ? ', you trained' : ''}${pz ? ', paused' : ''}${o ? `, ${esc(b.name)} trained` : ''}`;
+            cells += `<button class="cal-day ${a ? 'mine' : ''} ${pz ? 'paused' : ''} ${k === tk ? 'today' : ''} ${fut ? 'future' : ''}" data-action="day" data-key="${k}" ${fut ? 'disabled' : ''} aria-label="${label}">${d}${o ? '<span class="bd"></span>' : ''}</button>`;
         }
         return `<section class="card cal-card">
                 <div class="cal-head">
@@ -1058,6 +1176,7 @@
                 <div class="legend">
                     <span><i class="lg lg-fill" style="--c:${colorOf(m)}"></i>${esc(m.name)} · ${mine}</span>
                     ${b ? `<span><i class="lg lg-dot" style="--c:${colorOf(b)}"></i>${esc(b.name)} · ${bud}</span><span>🤝 Both · ${both}</span>` : ''}
+                    ${off ? `<span><i class="lg lg-pause"></i>Paused · ${off}</span>` : ''}
                 </div>
             </section>
             <p class="hint">Tap any day to log a missed session or see who trained.</p>`;
@@ -1068,7 +1187,7 @@
         const row = p => {
             const x = p.days[k];
             const st = (p.steps || {})[k];
-            const detail = (x ? `Trained${x.w && x.w.length ? ` · ${x.w.map(wLabel).join(', ')}` : ''}${x.t ? ` · ${fmtTime(x.t)}` : ''}` : 'Rest day') + (st ? ` · 👟 ${fmtN(st)}` : '');
+            const detail = (x ? `Trained${x.w && x.w.length ? ` · ${x.w.map(wLabel).join(', ')}` : ''}${x.t ? ` · ${fmtTime(x.t)}` : ''}` : stats(p).paused.has(k) ? 'On pause 🏖️' : 'Rest day') + (st ? ` · 👟 ${fmtN(st)}` : '');
             return `<div class="day-row">${av(p)}<div class="grow"><strong>${esc(p.name)}</strong><small>${detail}</small></div>${x ? '<span class="pill good">💪</span>' : '<span class="pill">—</span>'}</div>`;
         };
         const mySteps = (m.steps || {})[k];
@@ -1119,11 +1238,11 @@
             const done = vals.filter(Boolean);
             const best = done.length > 1 && done.every(x => x.complete) ? Math.max(...done.map(x => x.pts)) : null;
             const contested = best !== null && done.some(x => Math.abs(x.pts - best) > 0.05);
-            return `<div class="at-row"><span>${parseKey(wk).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}${vals.some(x => x && !x.complete) ? ' <em>live</em>' : ''}</span>${vals.map(x => !x ? '<span>—</span>'
+            return `<div class="at-row"><span>${parseKey(wk).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}${vals.some(x => x && !x.complete) ? ' <em>live</em>' : ''}</span>${vals.map((x, i) => !x ? `<span>${stats(people[i]).pausedWeeks.has(wk) ? '🏖️' : '—'}</span>`
                 : `<span class="${contested && Math.abs(x.pts - best) <= 0.05 ? 'best' : ''}">${Math.round(x.pts)}<small class="sub"> ${x.done}/${x.plan}</small></span>`).join('')}</div>`;
         }).join('');
         const foot = `<div class="at-row at-total"><span>Month score</span>${people.map(p => `<span>${fmtPts(stats(p).monthCS)}</span>`).join('')}</div>`;
-        return `<section class="card"><div class="card-head"><h3>${monthName(mk)} scoreboard</h3></div><div class="at" style="--n:${people.length}">${head}${rows}${foot}</div><p class="fine left">Points per week · sessions done/planned. Live week doesn't count until Sunday ends.</p></section>`;
+        return `<section class="card"><div class="card-head"><h3>${monthName(mk)} scoreboard</h3></div><div class="at" style="--n:${people.length}">${head}${rows}${foot}</div><p class="fine left">Points per week · sessions done/planned. Live week doesn't count until Sunday ends. 🏖️ = paused week, not scored.</p></section>`;
     }
 
     function plansCard(people) {
@@ -1142,11 +1261,14 @@
         const sm = stats(m), sb = stats(b);
         const diff = Math.round(sm.weekPts - sb.weekPts);
         let v;
-        if (sm.weekA >= 1 && sb.weekA >= 1) v = 'Both plans complete. Perfect week all round 🤝';
+        if (sm.cur.paused || sb.cur.paused) {
+            v = sm.cur.paused && sb.cur.paused ? 'You\'re both on pause this week 🏖️'
+                : `${sm.cur.paused ? 'You are' : `${b.name} is`} on pause this week, so it won't count in the head-to-head 🏖️`;
+        } else if (sm.weekA >= 1 && sb.weekA >= 1) v = 'Both plans complete. Perfect week all round 🤝';
         else if (sm.weekA >= 1) v = `Your plan is done ✅ ${b.name} needs ${sb.plan - sb.week} more.`;
         else if (sb.weekA >= 1) v = `${b.name}'s plan is done. You need ${sm.plan - sm.week} more!`;
         else v = diff === 0 ? 'Level on points. First to finish their plan sets the pace 🏁' : `${diff > 0 ? 'You lead' : `${b.name} leads`} by ${Math.abs(diff)} pts so far.`;
-        const row = (p, s) => `<div class="mrow"><div class="mrow-top"><span>${esc(p.name)} <small class="sub">${s.week}/${s.plan} planned</small></span><span><b>${Math.round(s.weekPts)}</b> pts</span></div>${bar(colorOf(p), s.weekA, 'thick')}</div>`;
+        const row = (p, s) => `<div class="mrow"><div class="mrow-top"><span>${esc(p.name)} <small class="sub">${s.cur.paused ? '🏖️ paused' : `${s.week}/${s.plan} planned`}</small></span><span><b>${Math.round(s.weekPts)}</b> pts</span></div>${bar(colorOf(p), s.weekA, 'thick')}</div>`;
         return `<section class="card"><h3>This week's showdown</h3>${row(m, sm)}${row(b, sb)}<p class="verdict">${esc(v)}</p></section>`;
     }
 
@@ -1295,6 +1417,12 @@
                     return row('🎯', 'Weekly plan', sub, 'plan');
                 })()}
                 ${row('ⓘ', 'How points work', 'Completion × difficulty × plan loyalty', 'score-help')}
+                ${(() => {
+                    const p = s.openPause, u = pauseUsage(m, today().getFullYear());
+                    const sub = s.pausedToday ? `On pause until ${fmtShort(p.to)}` : p ? `Scheduled ${fmtShort(p.from)} – ${fmtShort(p.to)}`
+                        : `For trips or illness · ${Math.max(0, PAUSE.yearDays - u.days)} of ${PAUSE.yearDays} days left this year`;
+                    return row('🏖️', 'Pause', sub, 'pause');
+                })()}
                 ${others.length > 1 ? `<label class="row"><span class="row-ic">🤝</span><span class="grow">Compare with</span><select data-change="buddy">${others.map(o => `<option value="${o.id}" ${b && o.id === b.id ? 'selected' : ''}>${esc(o.name)}</option>`).join('')}</select></label>` : ''}
                 ${row('�', 'Log steps', `${fmtN(s.stepsTotal)} steps logged in total`, 'log-steps')}
                 ${row('📸', 'Progress photos', `${state.photos.length} on this phone · private`, 'photos')}
@@ -1525,6 +1653,51 @@
         updatePlanPreview($('#plan-form'));
     }
 
+    function updatePausePreview(f) {
+        const m = me(), el = f && f.querySelector('.pause-preview');
+        if (!m || !el) return;
+        const from = f.elements.from.value, to = f.elements.to.value, edit = openPauseOf(m);
+        const err = pauseError(m, from, to, edit);
+        const btn = f.querySelector('button[type=submit]');
+        const same = edit && edit.from === from && edit.to === to;
+        btn.disabled = !!err || same;
+        if (err) { el.innerHTML = `<span class="warn-txt">${esc(err)}</span>`; return; }
+        const len = pauseLen(from, to), back = keyOf(addDays(parseKey(to), 1));
+        const fy = Number(from.slice(0, 4)), u = pauseUsage(m, fy, edit);
+        el.innerHTML = same ? '✅ That\'s your current pause.'
+            : `<b>${len} days</b>, ${fmtShort(from)} – ${fmtShort(to)}. Back on ${fmtShort(back)}.<br>
+                Leaves ${PAUSE.yearCount - u.count - 1} more pause${PAUSE.yearCount - u.count - 1 === 1 ? '' : 's'} and ${PAUSE.yearDays - u.days - pauseDaysIn(from, to, fy)} pause days for ${fy}.`;
+    }
+
+    function openPause() {
+        const m = me(), tk = todayKey(), p = openPauseOf(m), started = !!p && p.from <= tk;
+        const y = today().getFullYear(), u = pauseUsage(m, y);
+        const from = p ? p.from : tk, to = p ? p.to : keyOf(addDays(today(), 6));
+        const maxFrom = keyOf(addDays(today(), PAUSE.leadDays));
+        const intro = started ? `You're on pause since ${fmtShort(p.from)}. Back from a trip early? End it now, or move your last day if plans changed.`
+            : p ? `Scheduled for ${fmtShort(p.from)} – ${fmtShort(p.to)}. You can change or cancel it for free until it starts.`
+                : 'Going on a trip or out sick? Pause so your streak and weekly plan wait for you. Your buddy will see you\'re on a break.';
+        openSheet(`<h2 class="sheet-title">🏖️ ${started ? 'On pause' : p ? 'Pause scheduled' : 'Pause'}</h2>
+            <p class="muted">${intro}</p>
+            <form id="pause-form" novalidate>
+                <div class="field-row">
+                    <label class="field"><span>First day</span><input name="from" type="date" value="${from}" min="${started ? p.from : tk}" max="${maxFrom}" ${started ? 'readonly' : ''} required></label>
+                    <label class="field"><span>Last day</span><input name="to" type="date" value="${to}" min="${tk}" required></label>
+                </div>
+                <div class="plan-preview pause-preview"></div>
+                <p class="form-err"></p>
+                <button class="btn btn-primary" type="submit">${p ? 'Save changes' : 'Start pause'}</button>
+                ${started ? '<button class="btn btn-danger" type="button" data-action="pause-end">End pause now</button>' : p ? '<button class="btn btn-ghost" type="button" data-action="pause-end">Cancel pause (free)</button>' : ''}
+            </form>
+            <div class="rules pause-rules">
+                <div class="rule"><span class="rule-ic">📏</span><div><b>${PAUSE.minDays}–${PAUSE.maxDays} days each</b><small>Shorter breaks are rest days, which your plan already allows.</small></div></div>
+                <div class="rule"><span class="rule-ic">📅</span><div><b>${PAUSE.yearCount} pauses, ${PAUSE.yearDays} days a year</b><small>${y}: ${Math.max(0, PAUSE.yearCount - u.count)} pause${PAUSE.yearCount - u.count === 1 ? '' : 's'} and ${Math.max(0, PAUSE.yearDays - u.days)} days left. Ending early gives back unused days.</small></div></div>
+                <div class="rule"><span class="rule-ic">⏳</span><div><b>No backdating, ${PAUSE.gapDays} days between</b><small>Start today or up to ${PAUSE.leadDays} days ahead. Missed days can't be paused after the fact.</small></div></div>
+                <div class="rule"><span class="rule-ic">⚖️</span><div><b>What it does</b><small>Paused days don't break your streak. Partly paused weeks expect a share of your plan; fully paused weeks aren't scored or compared with your buddy. Check-ins while paused still count.</small></div></div>
+            </div>`, { kind: 'pause' });
+        updatePausePreview($('#pause-form'));
+    }
+
     function openScoreHelp() {
         const m = me(), g = m ? m.weeklyGoal : DEFAULT_GOAL;
         openSheet(`<h2 class="sheet-title">How points work</h2>
@@ -1535,6 +1708,7 @@
                     <div class="mchips">${[1, 2, 3, 4, 5, 6, 7].map(n => `<span class="mchip ${n === g ? 'on' : ''}"><b>${n}</b>×${DIFF(n).toFixed(2)}</span>`).join('')}</div></div></div>
                 <div class="rule"><span class="rule-ic">🔒</span><div><b>Stay loyal to your plan</b><small>Each change cuts points for 90 days: −5%, −15%, −30% (max −40%). Raising counts as half. Free in your first 14 days.</small></div></div>
                 <div class="rule"><span class="rule-ic">🏆</span><div><b>Win weeks and months</b><small>More points wins the week. Month score = average of its weeks. A week belongs to the month most of its days fall in.</small></div></div>
+                <div class="rule"><span class="rule-ic">🏖️</span><div><b>Pause for trips or illness</b><small>Paused days don't break streaks. Partly paused weeks expect a share of your plan; fully paused weeks aren't scored or compared. ${PAUSE.minDays}–${PAUSE.maxDays} days each, up to ${PAUSE.yearCount} pauses and ${PAUSE.yearDays} days a year, never backdated.</small></div></div>
             </div>
             <div class="formula">points = completion × difficulty × loyalty × 100</div>
             <button class="btn btn-ghost" data-action="close-sheet">Got it</button>`, { kind: 'help' });
@@ -1731,6 +1905,20 @@
         a.remove();
     }
 
+    // Ends the open pause starting on `from` as of yesterday; if it hasn't covered a past day yet it's removed (free cancel).
+    function endPause(from) {
+        const tk = todayKey(), yk = keyOf(addDays(today(), -1));
+        let removed = false;
+        closeSheet();
+        mutateMe(x => {
+            const p = (x.pauses || []).find(q => q.from === from);
+            if (!p) return;
+            if (p.from >= tk) { x.pauses = x.pauses.filter(q => q !== p); removed = true; } else p.to = yk;
+            x.profileAt = new Date().toISOString();
+        });
+        toast(removed ? 'Pause cancelled. Nothing used.' : 'Welcome back! Pause ended 💪');
+    }
+
     function doLogout() {
         closeSheet();
         clearPhotoUrls();
@@ -1796,6 +1984,17 @@
             toast('Pending plan change cancelled. No penalty.');
         },
         'score-help': () => openScoreHelp(),
+        pause: () => openPause(),
+        'pause-end': () => {
+            const p = openPauseOf(me());
+            if (!p) { closeSheet(); return; }
+            if (p.from > todayKey()) { endPause(p.from); return; }
+            openSheet(`<h2 class="sheet-title">End your pause now?</h2>
+                <p class="muted">Today counts as a normal day again. Unused days go back to your yearly allowance, but your next pause can start ${PAUSE.gapDays} days from now at the earliest.</p>
+                <button class="btn btn-danger" data-action="pause-end-confirm">End pause</button>
+                <button class="btn btn-ghost" data-action="pause">Keep pausing</button>`, { kind: 'pause' });
+        },
+        'pause-end-confirm': () => { const p = openPauseOf(me()); if (p) endPause(p.from); },
         'edit-profile': () => {
             const m = me();
             openSheet(`<h2 class="sheet-title">Edit profile</h2>
@@ -1989,6 +2188,23 @@
             });
             toast(imp.same ? 'Plan kept. Pending change cancelled.' : imp.free ? `Plan set to ${g}/week ✨` : `Plan changes to ${g}/week on ${fmtShort(imp.from)}`);
         },
+        'pause-form': f => {
+            const m = me(), edit = openPauseOf(m);
+            const from = f.elements.from.value, to = f.elements.to.value;
+            const err = pauseError(m, from, to, edit);
+            if (err) return formError(f, err);
+            const key = edit ? edit.from : null;
+            closeSheet();
+            mutateMe(x => {
+                x.pauses = x.pauses || [];
+                const p = key && x.pauses.find(q => q.from === key);
+                if (p) { p.from = from; p.to = to; } else x.pauses.push({ from, to, at: new Date().toISOString() });
+                x.pauses.sort((a, b) => a.from.localeCompare(b.from));
+                x.profileAt = new Date().toISOString();
+            });
+            haptic(15);
+            toast(edit ? 'Pause updated 🏖️' : from === todayKey() ? `Paused until ${fmtShort(to)}. Enjoy the break 🏖️` : `Pause scheduled from ${fmtShort(from)} 🏖️`);
+        },
         'steps-form': f => {
             const k = f.elements.date.value;
             const raw = String(f.elements.steps.value).trim();
@@ -2042,6 +2258,7 @@
             addPhoto(file);
             return;
         }
+        if (e.target.form && e.target.form.id === 'pause-form') { updatePausePreview(e.target.form); return; }
         if (e.target.name === 'date' && e.target.form && e.target.form.id === 'steps-form') {
             const k = e.target.value, m = me();
             if (m && DATE_RE.test(k)) e.target.form.elements.steps.value = (m.steps || {})[k] || '';
@@ -2052,6 +2269,10 @@
             ls.set(K.buddy, state.buddyId);
             render();
         }
+    });
+
+    document.addEventListener('input', e => {
+        if (e.target.form && e.target.form.id === 'pause-form') updatePausePreview(e.target.form);
     });
 
     document.addEventListener('keydown', e => {

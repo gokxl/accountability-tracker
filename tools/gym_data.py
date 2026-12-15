@@ -68,7 +68,9 @@ def current():
 def summary(m):
     days = sorted(m.get('days', {}))
     steps = m.get('steps', {})
-    return f"{m['id']:<28} {m.get('name', '?'):<12} {len(days):>4} days  last={days[-1] if days else '-'}  steps={sum(steps.values()):,} over {len(steps)} days"
+    pauses = ', '.join(f"{p['from']}..{p['to']}" for p in m.get('pauses', []))
+    return f"{m['id']:<28} {m.get('name', '?'):<12} {len(days):>4} days  last={days[-1] if days else '-'}  steps={sum(steps.values()):,} over {len(steps)} days" + \
+        (f'  pauses={pauses}' if pauses else '')
 
 
 def write(files, apply):
